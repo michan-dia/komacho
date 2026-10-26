@@ -5,7 +5,7 @@
   var PW = KC.PW, PH = KC.PH;
   var $ = function (s, r) { return (r || document).querySelector(s); };
   var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
-  var VERSION = '1.0.0';
+  var VERSION = '1.0.5';
 
   var S = {
     docs: [],
@@ -354,6 +354,7 @@
     if (!S.doc) return;
     var r = wrap.getBoundingClientRect();
     var rows = visibleRows(), ov = !!settings().overview;
+    var multi = [].concat.apply([], rows).filter(function (i) { return i >= 0; }).length > 1; // 見開きなど、2ページ以上並んでいる
     var cols = rows.reduce(function (m, row) { return Math.max(m, row.length); }, 1);
     var spreadsPerRow = Math.ceil(cols / 2);
     var pad = r.width < 500 ? 14 : 28;
@@ -384,7 +385,7 @@
           if (idx >= 0) {
             o.canvas = document.createElement('canvas');
             box.appendChild(o.canvas);
-            if (idx === S.pageIdx || ov) { o.overlay = document.createElement('canvas'); box.appendChild(o.overlay); }
+            if (idx === S.pageIdx || ov || multi) { o.overlay = document.createElement('canvas'); box.appendChild(o.overlay); }
             var left = KC.isLeftPage(S.doc, idx);
             box.appendChild(el('div', { class: 'pnum', html: (idx + 1) + (left ? ' <span class="mekuri">めくり</span>' : '') }));
           }
@@ -439,6 +440,8 @@
     });
   }
 
+  // 画面に2ページ以上並んでいるか(見開き・8ページ表示)。ページをまたいだドラッグに使う
+  function manyPages() { return S.boxes.filter(function (b) { return b.idx >= 0; }).length > 1; }
   function activeBox() { return S.boxes.find(function (b) { return b.idx === S.pageIdx; }); }
 
   var strokeCache = document.createElement('canvas');
@@ -453,7 +456,8 @@
     // 選択した線を動かしている途中は、動かした形で描く
     if (S.tool === 'select' && S.sel && act && act.type === 'select' && act.m) {
       var set = {}; S.sel.ids.forEach(function (i) { set[i] = 1; });
-      strokes = strokes.map(function (st, i) { return set[i] ? transformStroke(st, act.m, S.sel.box) : st; });
+      strokes = act.away ? strokes.filter(function (st, i) { return !set[i]; })
+        : strokes.map(function (st, i) { return set[i] ? transformStroke(st, act.m, S.sel.box) : st; });
     }
     KC.drawStrokes(ctx, strokes);
   }
@@ -683,10 +687,6 @@
       });
       o.appendChild(el('span', { class: 'vsep' }));
       [2, 4, 8, 14].forEach(function (s) { o.appendChild(sizeBtn(s, st.penSize === s, function () { KC.settings.set({ penSize: s }); renderToolOpts(); })); });
-      o.appendChild(el('span', { class: 'vsep' }));
-      o.appendChild(el('span', { class: 'opt-label', text: '手ぶれ補正' }));
-      o.appendChild(segmented([{ label: 'なし', value: 0 }, { label: '弱', value: 1 }, { label: '中', value: 2 }, { label: '強', value: 3 }],
-        st.stabilizer == null ? 1 : st.stabilizer, function (v) { KC.settings.set({ stabilizer: v }); }));
     } else if (S.tool === 'eraser') {
       o.appendChild(el('span', { class: 'opt-label', text: '太さ' }));
       [12, 28, 60].forEach(function (s) { o.appendChild(sizeBtn(s, st.eraserSize === s, function () { KC.settings.set({ eraserSize: s }); renderToolOpts(); }, true)); });
@@ -702,13 +702,17 @@
       }
     } else if (S.tool === 'select') {
       if (S.sel) {
-        o.appendChild(el('span', { class: 'opt-msg', text: '中をドラッグで移動・四隅で拡大縮小・青い丸で回転' }));
+        o.appendChild(el('span', { class: 'opt-msg', text: manyPages() ? '中をドラッグで移動(隣のページへも)・四隅で拡大縮小・青い丸で回転' : '中をドラッグで移動・四隅で拡大縮小・青い丸で回転' }));
         o.appendChild(el('button', { class: 'btn small', type: 'button', text: '左右反転', onclick: selFlip }));
+        o.appendChild(el('button', { class: 'btn small', type: 'button', text: 'コピー', onclick: selCopyClip }));
+        o.appendChild(el('button', { class: 'btn small', type: 'button', text: '切り取り', onclick: selCut }));
+        if (S.clip) o.appendChild(el('button', { class: 'btn small', type: 'button', text: '貼り付け', onclick: pasteClip }));
         o.appendChild(el('button', { class: 'btn small', type: 'button', text: '複製', onclick: selCopy }));
         o.appendChild(el('button', { class: 'btn small danger', type: 'button', text: '消す', onclick: selDelete }));
         o.appendChild(el('button', { class: 'btn small', type: 'button', text: '選択をやめる', onclick: function () { S.sel = null; drawActive(); renderToolOpts(); } }));
       } else {
         o.appendChild(el('span', { class: 'opt-msg', text: '描いた線を指で囲むと選べます' }));
+        if (S.clip) o.appendChild(el('button', { class: 'btn small primary', type: 'button', text: '貼り付け', onclick: pasteClip }));
         o.appendChild(el('button', { class: 'btn small', type: 'button', text: 'このページを全部選ぶ', onclick: function () {
           var n = curPage().strokes.length; if (!n) { toast('このページには線がありません'); return; }
           var ids = []; for (var i = 0; i < n; i++) ids.push(i);
@@ -1013,13 +1017,17 @@
     if (pan) { movePan(e); return; }
     if (!act) return;
     var box = activeBox();
-    if (act.type === 'stroke') {
+    if (act.type === 'erase') {
+      var evs2 = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+      if (!evs2.length) evs2 = [e];
+      evs2.forEach(function (ev) { moveErase(pagePoint(ev, box)); });
+    } else if (act.type === 'stroke') {
       var evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
       if (!evs.length) evs = [e];
       evs.forEach(function (ev) { addStrokePoint(pagePoint(ev, box)); });
     } else if (act.type === 'panel') movePanelAct(pagePoint(e, box));
     else if (act.type === 'text') moveTextAct(pagePoint(e, box), e);
-    else if (act.type === 'select') moveSelectAct(pagePoint(e, box));
+    else if (act.type === 'select') moveSelectAct(pagePoint(e, box), e);
   });
 
   function endPointer(e) {
@@ -1040,8 +1048,9 @@
     }
     var box = activeBox(), pt = pagePoint(e, box);
     if (a.type === 'stroke') endStroke(a);
+    else if (a.type === 'erase') endErase(a);
     else if (a.type === 'panel') endPanelAct(a, pt);
-    else if (a.type === 'select') endSelectAct(a, pt);
+    else if (a.type === 'select') endSelectAct(a, pt, e);
     else if (a.type === 'text') endTextAct(a, pt);
   }
   wrap.addEventListener('pointerup', endPointer);
@@ -1057,11 +1066,11 @@
   function cancelAction() { if (act) { cancelActionObj(act); act = null; } }
   function cancelActionObj(a) {
     if (dragAway) { dragAway = null; clearOtherOverlays(); }
-    if ((a.type === 'stroke' || a.type === 'panel' || a.type === 'text' || a.type === 'select') && a.before) {
+    if ((a.type === 'stroke' || a.type === 'erase' || a.type === 'panel' || a.type === 'text' || a.type === 'select') && a.before) {
       S.doc.pages[S.pageIdx] = JSON.parse(a.before);
       rebuildStrokeCache();
     }
-    if (a.type === 'select') { S.sel = null; rebuildStrokeCache(); renderToolOpts(); }
+    if (a.type === 'select') { clearOtherOverlays(); S.sel = null; rebuildStrokeCache(); renderToolOpts(); }
     clearOverlay();
     drawActive();
   }
@@ -1112,6 +1121,7 @@
   // ----- 描く・消す -----
   function startStroke(pt) {
     var st = settings(), eraser = S.tool === 'eraser';
+    if (eraser) { startErase(pt); return; }
     act = {
       type: 'stroke', before: snap(),
       s: { c: eraser ? null : st.penColor, s: eraser ? st.eraserSize : st.penSize, e: eraser, p: [KC.round(pt.x), KC.round(pt.y)] }
@@ -1123,15 +1133,102 @@
     KC.drawStroke(ctx, { c: act.s.c, s: act.s.s, e: eraser, p: [pt.x, pt.y] });
     requestDraw();
   }
+  // ----- 消しゴム: なぞったところの線そのものを切り取る -----
+  // 線を細かい点に分けて、消しゴムの円に入った点を取りのぞき、残りを別々の線に分ける
+  function segDist2(px, py, ax, ay, bx, by) {
+    var dx = bx - ax, dy = by - ay, l = dx * dx + dy * dy;
+    var t = l ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l)) : 0;
+    var qx = ax + dx * t - px, qy = ay + dy * t - py;
+    return qx * qx + qy * qy;
+  }
+  function resample(p, step) {
+    var out = [p[0], p[1]];
+    for (var i = 2; i < p.length; i += 2) {
+      var x0 = p[i - 2], y0 = p[i - 1], x1 = p[i], y1 = p[i + 1];
+      var d = Math.hypot(x1 - x0, y1 - y0), n = Math.max(1, Math.ceil(d / step));
+      for (var k = 1; k <= n; k++) out.push(x0 + (x1 - x0) * k / n, y0 + (y1 - y0) * k / n);
+    }
+    return out;
+  }
+  function eraseAlong(a, b, radius) {
+    var page = curPage(), changed = false, out = [];
+    var minx = Math.min(a.x, b.x) - radius, maxx = Math.max(a.x, b.x) + radius;
+    var miny = Math.min(a.y, b.y) - radius, maxy = Math.max(a.y, b.y) + radius;
+    page.strokes.forEach(function (st) {
+      if (st.e) { out.push(st); return; } // 前の版の消しゴムの線はそのまま
+      var r = radius + st.s / 2, p = st.p, hit = false;
+      // まず外側の四角で大まかに判定
+      for (var i = 0; i < p.length; i += 2) {
+        if (p[i] > minx - st.s && p[i] < maxx + st.s && p[i + 1] > miny - st.s && p[i + 1] < maxy + st.s) { hit = true; break; }
+      }
+      if (!hit && p.length > 2) {
+        for (var j = 2; j < p.length && !hit; j += 2) {
+          var sx0 = Math.min(p[j - 2], p[j]), sx1 = Math.max(p[j - 2], p[j]), sy0 = Math.min(p[j - 1], p[j + 1]), sy1 = Math.max(p[j - 1], p[j + 1]);
+          if (sx1 > minx - st.s && sx0 < maxx + st.s && sy1 > miny - st.s && sy0 < maxy + st.s) hit = true;
+        }
+      }
+      if (!hit) { out.push(st); return; }
+      var q = p.length > 2 ? resample(p, Math.max(1.5, Math.min(radius * 0.35, 6))) : p.slice();
+      var keep = [], any = false, r2 = r * r;
+      for (var k = 0; k < q.length; k += 2) {
+        var inside = segDist2(q[k], q[k + 1], a.x, a.y, b.x, b.y) < r2;
+        keep.push(!inside); if (inside) any = true;
+      }
+      if (!any) { out.push(st); return; }
+      changed = true;
+      var run = [];
+      var flush = function () {
+        if (run.length >= 4) out.push(Object.assign({}, st, { p: run.map(KC.round) })); // 2点以上残った部分だけ線にする
+        run = [];
+      };
+      for (var m = 0; m < keep.length; m++) {
+        if (keep[m]) run.push(q[m * 2], q[m * 2 + 1]); else flush();
+      }
+      flush();
+    });
+    if (changed) page.strokes = out;
+    return changed;
+  }
+  function eraseRadius() { return settings().eraserSize / 2; }
+  function drawEraserRing(pt) {
+    var b = activeBox(); if (!b || !b.overlay) return;
+    var ov = b.overlay, ctx = ov.getContext('2d'), k = ov.width / PW;
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, ov.width, ov.height);
+    if (!pt) return;
+    ctx.setTransform(k, 0, 0, k, 0, 0);
+    ctx.beginPath(); ctx.arc(pt.x, pt.y, eraseRadius(), 0, Math.PI * 2);
+    ctx.lineWidth = 1.5 / unitsPerPx(); ctx.strokeStyle = 'rgba(47,111,228,.8)'; ctx.stroke();
+  }
+  function startErase(pt) {
+    act = { type: 'erase', before: snap(), last: pt, changed: false };
+    if (eraseAlong(pt, pt, eraseRadius())) { act.changed = true; rebuildStrokeCache(); requestDraw(); }
+    drawEraserRing(pt);
+  }
+  var eraseRaf = false;
+  function moveErase(pt) {
+    if (eraseAlong(act.last, pt, eraseRadius())) act.changed = true;
+    act.last = pt;
+    drawEraserRing(pt);
+    if (!eraseRaf) {
+      eraseRaf = true;
+      requestAnimationFrame(function () { eraseRaf = false; rebuildStrokeCache(); drawActive(); });
+    }
+  }
+  function endErase(a) {
+    drawEraserRing(null);
+    if (a.changed) commit(a.before);
+    rebuildStrokeCache(); drawActive();
+  }
+
   function cacheCtx() {
     var ctx = strokeCache.getContext('2d'), k = strokeCache.width / PW;
     ctx.setTransform(k, 0, 0, k, 0, 0);
     return ctx;
   }
   // 手ぶれ補正: 入力点をなめらかに追いかける(強いほどゆっくり追う)
-  var STAB = [1, 0.5, 0.3, 0.18]; // なし・弱・中・強
+  var STAB_ALPHA = 0.5; // 手ぶれ補正はいつも「弱」
   function addStrokePoint(raw) {
-    var a = STAB[settings().stabilizer == null ? 1 : settings().stabilizer] || 1;
+    var a = STAB_ALPHA;
     if (act.s.e) a = 1; // 消しゴムは補正しない
     act.raw = raw;
     if (!act.sm) act.sm = { x: act.s.p[0], y: act.s.p[1] };
@@ -1156,7 +1253,7 @@
     // 補正で遅れた分を、ペンを離した位置まで追いつかせる
     if (a.sm && a.raw) {
       act = a;
-      var al = STAB[settings().stabilizer == null ? 1 : settings().stabilizer] || 1;
+      var al = STAB_ALPHA;
       for (var i = 0; i < 12 && Math.hypot(a.raw.x - a.sm.x, a.raw.y - a.sm.y) > 1; i++) {
         a.sm.x += (a.raw.x - a.sm.x) * Math.max(al, 0.35);
         a.sm.y += (a.raw.y - a.sm.y) * Math.max(al, 0.35);
@@ -1316,6 +1413,7 @@
     return xf(b.x + b.w / 2, b.y - off, m, b);
   }
   function drawSelFrame(ctx) {
+    if (act && act.type === 'select' && act.away) return; // 別のページへ持っていく途中は枠を出さない
     var m = act && act.type === 'select' && act.m ? act.m : null;
     var cs = selCorners(m), rh = selRotHandle(m), u = unitsPerPx();
     var topMid = { x: (cs[0].x + cs[1].x) / 2, y: (cs[0].y + cs[1].y) / 2 };
@@ -1341,7 +1439,7 @@
     }
     act.mode = 'lasso'; act.poly = [pt.x, pt.y];
   }
-  function moveSelectAct(pt) {
+  function moveSelectAct(pt, e) {
     if (Math.hypot(pt.x - act.start.x, pt.y - act.start.y) > 4 / unitsPerPx()) act.moved = true;
     if (act.mode === 'lasso') {
       act.poly.push(pt.x, pt.y);
@@ -1356,6 +1454,25 @@
       return;
     }
     var c = selCenter(S.sel.box);
+    if (act.mode === 'move' && manyPages() && e) {
+      // 8ページ表示: 別のページの上に来たら、そのページに下見を出す
+      var tb = boxAt(e);
+      clearOtherOverlays();
+      if (tb && tb.idx >= 0 && tb.idx !== S.pageIdx) {
+        var tp = pagePoint(e, tb), dx = tp.x - act.start.x, dy = tp.y - act.start.y;
+        var octx = tb.overlay.getContext('2d'), k2 = tb.overlay.width / PW;
+        octx.setTransform(k2, 0, 0, k2, 0, 0);
+        octx.globalAlpha = 0.75;
+        var page0 = curPage();
+        KC.drawStrokes(octx, S.sel.ids.map(function (i) { return transformStroke(page0.strokes[i], { tx: dx, ty: dy, s: 1, r: 0 }, S.sel.box); }));
+        octx.globalAlpha = 1;
+        act.target = { idx: tb.idx, dx: dx, dy: dy };
+        if (!act.away) { act.away = true; rebuildStrokeCache(); requestDraw(); }
+        return;
+      }
+      act.target = null;
+      if (act.away) act.away = false;
+    }
     if (act.mode === 'move') { act.m.tx = pt.x - act.start.x; act.m.ty = pt.y - act.start.y; }
     else if (act.mode === 'scale') act.m.s = Math.max(0.05, Math.hypot(pt.x - c.x, pt.y - c.y) / act.d0);
     else if (act.mode === 'rotate') {
@@ -1370,17 +1487,50 @@
     if (a.mode === 'lasso') {
       clearOverlay();
       if (!a.moved || a.poly.length < 6) { S.sel = null; drawActive(); renderToolOpts(); return; }
-      var st = curPage().strokes, ids = [];
-      st.forEach(function (s2, i) {
-        var n = s2.p.length / 2, inside = 0;
-        for (var k = 0; k < s2.p.length; k += 2) if (inPoly(a.poly, s2.p[k], s2.p[k + 1])) inside++;
-        if (inside / n >= 0.5) ids.push(i);
+      // 囲んだ線を、囲みの線のところで切り分ける(囲みの中の部分だけを選ぶ)
+      var page = curPage(), before = snap(), out = [], ids = [], split = false;
+      page.strokes.forEach(function (s2) {
+        var n = s2.p.length / 2, inside = 0, k;
+        for (k = 0; k < s2.p.length; k += 2) if (inPoly(a.poly, s2.p[k], s2.p[k + 1])) inside++;
+        if (s2.e) { // 前の版の消しゴムの線は、半分以上入っていれば丸ごと
+          if (inside / n >= 0.5) ids.push(out.length);
+          out.push(s2); return;
+        }
+        if (inside === 0 && n > 1) {
+          // 点が全部外でも、まばらな線は中を通ることがあるので細かくして調べる
+          var q0 = resample(s2.p, 3), hit = false;
+          for (k = 0; k < q0.length && !hit; k += 2) if (inPoly(a.poly, q0[k], q0[k + 1])) hit = true;
+          if (!hit) { out.push(s2); return; }
+        } else if (inside === 0) { out.push(s2); return; }
+        if (inside === n) { ids.push(out.length); out.push(s2); return; }
+        // 中と外にまたがる線: 切り分ける
+        split = true;
+        var q = resample(s2.p, 3), run = [], runIn = null;
+        var flush = function () {
+          if (run.length >= 4) { if (runIn) ids.push(out.length); out.push(Object.assign({}, s2, { p: run.map(KC.round) })); }
+          run = [];
+        };
+        for (k = 0; k < q.length; k += 2) {
+          var isIn = inPoly(a.poly, q[k], q[k + 1]);
+          if (runIn !== null && isIn !== runIn) {
+            var lx = run[run.length - 2], ly = run[run.length - 1];
+            flush();
+            run.push(lx, ly); // 切れ目で線がとぎれないよう、前の点からつなぐ
+          }
+          runIn = isIn;
+          run.push(q[k], q[k + 1]);
+        }
+        flush();
       });
-      S.sel = ids.length ? { ids: ids, box: strokesBox(ids) } : null;
+      if (split) page.strokes = out;
+      S.sel = ids.length ? { ids: ids, box: strokesBox(ids), preSplit: split ? before : null } : null;
+      if (split) rebuildStrokeCache();
       if (!ids.length) toast('囲んだ中に線がありませんでした');
       drawActive(); renderToolOpts();
       return;
     }
+    if (a.target) { clearOtherOverlays(); moveSelToPage(a); return; }
+    if (a.away) { clearOtherOverlays(); }
     if (!a.moved) { act = null; drawActive(); return; }
     var page = curPage(), m = a.m, box = S.sel.box;
     S.sel.ids.forEach(function (i) {
@@ -1389,19 +1539,75 @@
       page.strokes[i] = t;
     });
     S.sel.box = strokesBox(S.sel.ids);
-    commit(a.before);
+    commit(selBefore(a.before));
     rebuildStrokeCache(); drawActive();
+  }
+  // 選んだ線を別のページへ移す(8ページ表示でドラッグしたとき)
+  // 切り分けたあと最初の操作は、切り分ける前の状態を「元」にする(取り消すと切れ目も戻る)
+  function selBefore(b) {
+    var pre = S.sel && S.sel.preSplit;
+    if (pre) S.sel.preSplit = null;
+    return pre || b;
+  }
+  function moveSelToPage(a) {
+    var from = S.pageIdx, to = a.target.idx;
+    a.before = selBefore(a.before);
+    var src = S.doc.pages[from], dst = S.doc.pages[to];
+    var dstBefore = JSON.stringify(dst), set = {};
+    S.sel.ids.forEach(function (i) { set[i] = 1; });
+    var moving = S.sel.ids.map(function (i) {
+      var t = transformStroke(src.strokes[i], { tx: a.target.dx, ty: a.target.dy, s: 1, r: 0 }, S.sel.box);
+      t.p = t.p.map(KC.round); return t;
+    });
+    src.strokes = src.strokes.filter(function (_, i) { return !set[i]; });
+    var start = dst.strokes.length;
+    dst.strokes = dst.strokes.concat(moving);
+    commitMulti([
+      { i: from, b: a.before, a: JSON.stringify(src) },
+      { i: to, b: dstBefore, a: JSON.stringify(dst) }
+    ], to);
+    S.pageIdx = to; S.doc.lastPage = to;
+    var ids = []; for (var k = start; k < dst.strokes.length; k++) ids.push(k);
+    layoutStageKeep();
+    S.sel = { ids: ids, box: strokesBox(ids) };
+    rebuildStrokeCache(); drawActive(); renderToolOpts();
+    toast((from + 1) + 'ページから' + (to + 1) + 'ページへ移しました');
+  }
+  // コピー・切り取り・貼り付け(ページやネームをまたいで使える)
+  function selToClip() {
+    if (!S.sel) return false;
+    var page = curPage();
+    S.clip = { strokes: S.sel.ids.map(function (i) { return JSON.parse(JSON.stringify(page.strokes[i])); }), page: S.pageIdx, doc: S.doc.id, n: 0 };
+    return true;
+  }
+  function selCopyClip() { if (selToClip()) { toast('コピーしました'); renderToolOpts(); } }
+  function selCut() { if (selToClip()) { selDelete(); toast('切り取りました'); } }
+  function pasteClip() {
+    if (!S.clip || !S.clip.strokes.length) { toast('コピーした線がありません'); return; }
+    if (S.tool !== 'select') setTool('select');
+    var before = snap(), page = curPage(), start = page.strokes.length;
+    // 同じページに貼るときは、少しずらして重ならないようにする
+    var off = (S.clip.doc === S.doc.id && S.clip.page === S.pageIdx) ? 30 * (++S.clip.n) : 0;
+    S.clip.strokes.forEach(function (st) {
+      var c = JSON.parse(JSON.stringify(st));
+      if (off) c.p = c.p.map(function (v) { return KC.round(v + off); });
+      page.strokes.push(c);
+    });
+    var ids = []; for (var k = start; k < page.strokes.length; k++) ids.push(k);
+    S.sel = { ids: ids, box: strokesBox(ids) };
+    commit(before); rebuildStrokeCache(); drawActive(); renderToolOpts();
+    toast((S.pageIdx + 1) + 'ページに貼り付けました');
   }
   function selDelete() {
     if (!S.sel) return;
-    var before = snap(), set = {};
+    var before = selBefore(snap()), set = {};
     S.sel.ids.forEach(function (i) { set[i] = 1; });
     curPage().strokes = curPage().strokes.filter(function (_, i) { return !set[i]; });
     S.sel = null; commit(before); rebuildStrokeCache(); drawActive(); renderToolOpts();
   }
   function selFlip() {
     if (!S.sel) return;
-    var before = snap(), page = curPage(), c = selCenter(S.sel.box);
+    var before = selBefore(snap()), page = curPage(), c = selCenter(S.sel.box);
     S.sel.ids.forEach(function (i) {
       var st = page.strokes[i];
       st.p = st.p.map(function (v, k) { return k % 2 === 0 ? KC.round(2 * c.x - v) : v; });
@@ -1410,7 +1616,7 @@
   }
   function selCopy() {
     if (!S.sel) return;
-    var before = snap(), page = curPage(), start = page.strokes.length;
+    var before = selBefore(snap()), page = curPage(), start = page.strokes.length;
     S.sel.ids.forEach(function (i) {
       var st = JSON.parse(JSON.stringify(page.strokes[i]));
       st.p = st.p.map(function (v) { return KC.round(v + 30); });
@@ -1482,7 +1688,7 @@
     if (act.multiClear) return;
     if (act.b && act.moved) {
       // 8ページ表示: 指が別のページの上にあれば、そのページに下見を出す
-      var tb = settings().overview ? boxAt(e) : null;
+      var tb = manyPages() ? boxAt(e) : null;
       clearOtherOverlays();
       if (tb && tb.idx >= 0 && tb.idx !== S.pageIdx) {
         var tp = pagePoint(e, tb);
@@ -1588,6 +1794,9 @@
     var mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
     if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
+    if (mod && e.key.toLowerCase() === 'c' && S.tool === 'select' && S.sel) { e.preventDefault(); selCopyClip(); return; }
+    if (mod && e.key.toLowerCase() === 'x' && S.tool === 'select' && S.sel) { e.preventDefault(); selCut(); return; }
+    if (mod && e.key.toLowerCase() === 'v' && S.clip) { e.preventDefault(); pasteClip(); return; }
     if (mod) return;
     if (e.key === ' ') { spaceDown = true; wrap.dataset.tool = 'hand'; e.preventDefault(); return; }
     var map = { p: 'pen', b: 'pen', e: 'eraser', k: 'panel', t: 'text', h: 'hand', v: 'select', s: 'select' };

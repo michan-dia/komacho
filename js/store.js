@@ -117,7 +117,6 @@
     autoSync: true,
     penColor: '#222222',
     penSize: 4,
-    stabilizer: 1,        // 手ぶれ補正 0なし 1弱 2中 3強
     eraserSize: 28,
     showOrderNumbers: false, // 吹き出しの読む順の番号(初期は出さない)
     template: 't3'
