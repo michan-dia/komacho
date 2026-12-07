@@ -1,5 +1,5 @@
 /* コマ帖 — オフラインでも開けるようにする */
-var CACHE = 'komacho-v1.0.5';
+var CACHE = 'komacho-v1.0.6';
 var FILES = ['./', 'index.html', 'styles.css', 'config.js', 'js/model.js', 'js/store.js', 'js/exporter.js', 'js/drive.js', 'js/app.js',
   'help.html', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 self.addEventListener('install', function (e) {

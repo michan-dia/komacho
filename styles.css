@@ -363,9 +363,10 @@ textarea:focus, input:focus { outline: 2px solid var(--blue); outline-offset: -1
 .pagerow { display: flex; justify-content: center; }
 .pagerow:last-child { margin-bottom: 0 !important; }
 .pagepair { display: flex; }
-.stage.ov .pagebox .pnum { bottom: -22px; font-size: 11px; }
-.stage.ov .pagebox.current { outline: 2px solid var(--blue); outline-offset: 1px; z-index: 1; }
+.stage.ov .pagebox .pnum { bottom: calc(-22px * var(--iz, 1)); font-size: calc(11px * var(--iz, 1)); }
+.stage.ov .pagebox.current { outline: calc(2px * var(--iz, 1)) solid var(--blue); outline-offset: calc(1px * var(--iz, 1)); z-index: 1; }
 .ovbtn[aria-pressed="true"] { background: var(--blue-soft); color: var(--blue-ink); }
 @media (max-width: 420px) { .topbar .iconbtn { width: 34px; } .pagebtn { padding: 0 9px; } }
 .tool span { white-space: nowrap; letter-spacing: -.02em; }
 a.btn { text-decoration: none; color: inherit; }
+.stage.zooming { transition: transform .24s cubic-bezier(.2,.7,.2,1); }

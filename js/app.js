@@ -5,7 +5,7 @@
   var PW = KC.PW, PH = KC.PH;
   var $ = function (s, r) { return (r || document).querySelector(s); };
   var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
-  var VERSION = '1.0.5';
+  var VERSION = '1.0.6';
 
   var S = {
     docs: [],
@@ -303,6 +303,7 @@
       S.pageIdx = Math.min(d.lastPage || 0, d.pages.length - 1);
       S.hist = []; S.fut = [];
       S.selBalloon = S.selPanel = S.pending = null;
+      S.zoomed = false;
       $('#home').hidden = true;
       $('#editor').hidden = false;
       $('#docTitle').textContent = d.title;
@@ -401,8 +402,11 @@
       S.view.tx = (r.width - S.base.w) / 2;
       S.view.ty = Math.max(pad, (r.height - S.base.h - 22) / 2);
       S.view.fitted = true;
+      if (S.zoomed && ov) { applyView(); focusView(S.pageIdx); }
+      else S.zoomed = false;
     }
     applyView();
+    updateZoomBtn();
     sizeCanvases();
     rebuildStrokeCache();
     drawAll();
@@ -412,11 +416,66 @@
 
   function applyView() {
     stage.style.transform = 'translate(' + S.view.tx + 'px,' + S.view.ty + 'px) scale(' + S.view.z + ')';
+    stage.style.setProperty('--iz', String(1 / S.view.z)); // 拡大しても番号の大きさは変えない
+  }
+
+  // 8ページ表示はページが小さいので、もっと大きくまで拡大できる
+  function maxZoom() { return settings().overview ? 16 : 6; }
+
+  // 8ページ表示で、1ページを画面いっぱいに拡大する(表示だけを変える)
+  function focusView(idx) {
+    var b = S.boxes.find(function (x) { return x.idx === idx; });
+    if (!b) return false;
+    var r = wrap.getBoundingClientRect(), br = b.el.getBoundingClientRect();
+    var z0 = S.view.z;
+    var x = (br.left - r.left - S.view.tx) / z0, y = (br.top - r.top - S.view.ty) / z0;
+    var w = br.width / z0, h = br.height / z0;
+    var pad = r.width < 500 ? 10 : 24;
+    var z = Math.min((r.width - pad * 2) / w, (r.height - pad * 2 - 22) / h);
+    z = Math.max(1, Math.min(maxZoom(), z));
+    S.view.z = z;
+    S.view.tx = (r.width - w * z) / 2 - x * z;
+    S.view.ty = Math.max(pad, (r.height - h * z - 22) / 2) - y * z;
+    S.zoomed = true;
+    return true;
+  }
+  function animateView() {
+    stage.classList.add('zooming');
+    applyView();
+    clearTimeout(animateView.t);
+    animateView.t = setTimeout(function () { stage.classList.remove('zooming'); }, 260);
+    updateZoomBtn();
+    updatePageLabel();
+    scheduleRes();
+  }
+  function zoomToPage(idx) {
+    if (!settings().overview) return;
+    if (focusView(idx)) animateView();
+  }
+  function zoomOutAll() {
+    var r = wrap.getBoundingClientRect(), pad = r.width < 500 ? 14 : 28;
+    S.view.z = 1;
+    S.view.tx = (r.width - S.base.w) / 2;
+    S.view.ty = Math.max(pad, (r.height - S.base.h - 22) / 2);
+    S.zoomed = false;
+    animateView();
+  }
+  function toggleZoom() {
+    if (!S.doc || !settings().overview) return;
+    if (S.zoomed) zoomOutAll(); else zoomToPage(S.pageIdx);
+  }
+  function updateZoomBtn() {
+    var btn = $('#zoomPage'); if (!btn) return;
+    var ov = !!settings().overview;
+    btn.hidden = !ov;
+    btn.setAttribute('aria-pressed', String(!!(ov && S.zoomed)));
+    var t = S.zoomed ? '8ページ全体を表示' : 'このページを拡大して描く';
+    btn.setAttribute('aria-label', t); btn.title = t + '(Z)';
   }
 
   function pixelScale() {
     var dpr = window.devicePixelRatio || 1;
-    var k = S.base.pageW * dpr * Math.min(Math.max(S.view.z, 1), 3) / PW;
+    var k = S.base.pageW * dpr * Math.min(Math.max(S.view.z, 1), 8) / PW;
     return Math.min(k, 3600 / PW);
   }
 
@@ -559,13 +618,16 @@
     var d = S.doc, i = S.pageIdx;
     var left = KC.isLeftPage(d, i);
     $('#pageLabel').innerHTML = '<b>' + (i + 1) + '</b> / ' + d.pages.length + (left ? '<span class="mekuri">めくり</span>' : '');
-    if (settings().overview) {
+    if (settings().overview && !S.zoomed) {
       var sp = KC.spreads(d), si = Math.max(0, sp.findIndex(function (s2) { return s2.indexOf(i) >= 0; }));
       var g = Math.floor(si / 4);
       $('#prevPage').disabled = g <= 0;
       $('#nextPage').disabled = (g + 1) * 4 >= sp.length;
       var pages = [].concat.apply([], sp.slice(g * 4, g * 4 + 4)).filter(function (x) { return x >= 0; });
       $('#pageLabel').innerHTML = '<b>' + (Math.min.apply(null, pages) + 1) + '–' + (Math.max.apply(null, pages) + 1) + '</b> / ' + d.pages.length;
+    } else if (settings().overview) {
+      $('#prevPage').disabled = i <= 0;
+      $('#nextPage').disabled = i >= d.pages.length - 1;
     } else {
       $('#prevPage').disabled = i <= 0;
       $('#nextPage').disabled = i >= d.pages.length - 1;
@@ -586,6 +648,14 @@
   // 前後へ: 8ページ表示のときは8ページ(見開き4つ)ずつ進む
   function stepPage(dir) {
     if (!settings().overview) { goPage(S.pageIdx + dir); return; }
+    if (S.zoomed) {
+      // 拡大中は1ページずつ進み、そのページを拡大する
+      var to = Math.max(0, Math.min(S.doc.pages.length - 1, S.pageIdx + dir));
+      if (to === S.pageIdx) return;
+      goPage(to);
+      zoomToPage(to);
+      return;
+    }
     var sp = KC.spreads(S.doc);
     var si = Math.max(0, sp.findIndex(function (s2) { return s2.indexOf(S.pageIdx) >= 0; }));
     var g = Math.floor(si / 4) + dir, gs = sp.slice(g * 4, g * 4 + 4);
@@ -799,7 +869,7 @@
       }
     } else if (S.tool === 'hand') {
       o.appendChild(el('span', { class: 'opt-msg', text: '2本指で拡大・移動もできます' }));
-      o.appendChild(el('button', { class: 'btn small', type: 'button', text: '全体を表示', onclick: function () { layoutStage(true); } }));
+      o.appendChild(el('button', { class: 'btn small', type: 'button', text: '全体を表示', onclick: function () { S.zoomed = false; layoutStage(true); } }));
     }
   }
 
@@ -964,7 +1034,7 @@
   }
 
   /* ================= 入力(指・ペン・マウス) ================= */
-  var ptrs = new Map(), act = null, pinch = null, pan = null, gestureLock = false, spaceDown = false;
+  var ptrs = new Map(), act = null, pinch = null, pan = null, gestureLock = false, spaceDown = false, lastTap = null;
 
   function pagePoint(e, box) {
     var r = box.el.getBoundingClientRect();
@@ -992,7 +1062,7 @@
     }
     if (ptrs.size > 2 || gestureLock) return;
     var box = boxAt(e);
-    if (e.button === 1 || S.tool === 'hand' || spaceDown || !box) { startPan(e); return; }
+    if (e.button === 1 || S.tool === 'hand' || spaceDown || !box) { startPan(e, box); return; }
     if (box.idx !== S.pageIdx) {
       if (!settings().overview) { act = { type: 'switch', idx: box.idx, x: e.clientX, y: e.clientY }; return; }
       // 8ページ表示: 触ったページをそのまま描く対象にする
@@ -1038,7 +1108,22 @@
       return;
     }
     if (ptrs.size === 0) gestureLock = false;
-    if (pan) { pan = null; wrap.classList.remove('panning'); return; }
+    if (pan) {
+      var pp = pan; pan = null; wrap.classList.remove('panning');
+      // 移動の道具でページをダブルタップ: 8ページ表示ならそのページを拡大/全体に戻す
+      if (settings().overview && Math.hypot(e.clientX - pp.x, e.clientY - pp.y) < 10 && Date.now() - pp.t < 300) {
+        var lt = lastTap; lastTap = { t: Date.now(), x: e.clientX, y: e.clientY, idx: pp.idx };
+        if (lt && lastTap.t - lt.t < 350 && Math.hypot(lt.x - e.clientX, lt.y - e.clientY) < 30) {
+          lastTap = null;
+          if (S.zoomed) zoomOutAll();
+          else if (pp.idx >= 0) {
+            if (pp.idx !== S.pageIdx) { S.pageIdx = pp.idx; S.doc.lastPage = pp.idx; S.selBalloon = S.selPanel = null; S.multi = []; S.sel = null; layoutStageKeep(); }
+            zoomToPage(pp.idx);
+          }
+        }
+      }
+      return;
+    }
     if (!act) return;
     var a = act; act = null;
     if (e.type === 'pointercancel') { cancelActionObj(a); return; }
@@ -1090,13 +1175,13 @@
     var r = wrap.getBoundingClientRect();
     var d = Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y);
     var m = { x: (p[0].x + p[1].x) / 2, y: (p[0].y + p[1].y) / 2 };
-    var z = Math.max(0.5, Math.min(6, pinch.z0 * d / pinch.d0));
+    var z = Math.max(0.5, Math.min(maxZoom(), pinch.z0 * d / pinch.d0));
     var sx = (pinch.m0.x - r.left - pinch.tx0) / pinch.z0, sy = (pinch.m0.y - r.top - pinch.ty0) / pinch.z0;
     S.view.z = z; S.view.tx = m.x - r.left - sx * z; S.view.ty = m.y - r.top - sy * z;
     applyView();
   }
-  function startPan(e) {
-    pan = { x: e.clientX, y: e.clientY, tx: S.view.tx, ty: S.view.ty };
+  function startPan(e, box) {
+    pan = { x: e.clientX, y: e.clientY, tx: S.view.tx, ty: S.view.ty, idx: box ? box.idx : -1, t: Date.now() };
     wrap.classList.add('panning');
   }
   function movePan(e) {
@@ -1108,7 +1193,7 @@
     e.preventDefault();
     var r = wrap.getBoundingClientRect();
     if (e.ctrlKey || e.metaKey) {
-      var z = Math.max(0.5, Math.min(6, S.view.z * Math.exp(-e.deltaY * 0.0022)));
+      var z = Math.max(0.5, Math.min(maxZoom(), S.view.z * Math.exp(-e.deltaY * 0.0022)));
       var sx = (e.clientX - r.left - S.view.tx) / S.view.z, sy = (e.clientY - r.top - S.view.ty) / S.view.z;
       S.view.z = z; S.view.tx = e.clientX - r.left - sx * z; S.view.ty = e.clientY - r.top - sy * z;
       scheduleRes();
@@ -1801,6 +1886,7 @@
     if (e.key === ' ') { spaceDown = true; wrap.dataset.tool = 'hand'; e.preventDefault(); return; }
     var map = { p: 'pen', b: 'pen', e: 'eraser', k: 'panel', t: 'text', h: 'hand', v: 'select', s: 'select' };
     if (map[e.key.toLowerCase()]) { setTool(map[e.key.toLowerCase()]); return; }
+    if (e.key.toLowerCase() === 'z' && settings().overview) { toggleZoom(); return; }
     if (e.key === 'ArrowLeft' || e.key === 'PageDown') { stepPage(1); return; }
     if (e.key === 'ArrowRight' || e.key === 'PageUp') { stepPage(-1); return; }
     if (e.key === 'Escape') { S.selBalloon = S.selPanel = S.pending = null; S.multi = []; S.sel = null; rebuildStrokeCache(); drawActive(); renderToolOpts(); closeSheet(); return; }
@@ -2116,10 +2202,11 @@
         KC.settings.set({ showOrderNumbers: !settings().showOrderNumbers }); drawActive();
       } },
       { label: settings().overview ? '1ページ表示にする' : '8ページ表示にする', run: toggleOverview },
-      { label: '全体を表示', run: function () { layoutStage(true); } }
+      { label: '全体を表示', run: function () { S.zoomed = false; layoutStage(true); } }
     ]);
   }
   function toggleOverview() {
+    S.zoomed = false;
     KC.settings.set({ overview: !settings().overview });
     $('#toggleOverview').setAttribute('aria-pressed', String(!!settings().overview));
     layoutStage(true);
@@ -2287,6 +2374,7 @@
   $('#openExport').addEventListener('click', function () { openSheet('exportSheet', renderExport); });
   $('#openDocMenu').addEventListener('click', docSettingsMenu);
   $('#toggleOverview').addEventListener('click', toggleOverview);
+  $('#zoomPage').addEventListener('click', toggleZoom);
   $('#toggleOverview').setAttribute('aria-pressed', String(!!settings().overview));
   $('#openSettings').addEventListener('click', function () { openSheet('settingsSheet', renderSettings); });
   $('#syncChip').addEventListener('click', syncNow);
